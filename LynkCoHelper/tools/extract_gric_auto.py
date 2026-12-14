@@ -111,6 +111,26 @@ def tap_consent():
         print(f"    [!] uiautomator 点击失败（忽略）：{e}")
     return False
 
+_screen_size = None
+
+
+def blind_tap_consent():
+    """坐标盲点同意按钮常见位置（uiautomator dump 慢，崩溃窗口里抢时间）。
+    只点中下部/右下（同意通常在此），不点左侧（防误点「不同意」）。"""
+    global _screen_size
+    try:
+        if _screen_size is None:
+            out = core.adb("shell", "wm", "size")
+            m = re.search(r"(\d+)x(\d+)", out)
+            _screen_size = (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
+            print(f"    [*] 屏幕尺寸 {_screen_size[0]}x{_screen_size[1]}")
+        w, h = _screen_size
+        for fx, fy in ((0.50, 0.82), (0.72, 0.85), (0.50, 0.75), (0.50, 0.90)):
+            core.adb("shell", "input", "tap", str(int(w * fx)), str(int(h * fy)))
+            time.sleep(0.4)
+    except Exception as e:
+        print(f"    [!] 盲点失败（忽略）：{e}")
+
 
 def ensure_root():
     """GRIC 堆取证要求 adbd 以 root 运行（google_apis 模拟器镜像支持）。"""
@@ -157,7 +177,7 @@ def app_main_pid():
     return None
 
 
-def snapshot_heap(pid, snap_dir, seq, block_mb=32):
+def snapshot_heap(pid, snap_dir, seq, block_mb=8, max_blocks=24):
     """dump 目标进程 dalvik 主堆到分块文件，高地址块优先。
 
     壳在 SDK init 后不久即 SIGSEGV（libndk 翻译），存活窗口只有几秒；
@@ -178,7 +198,7 @@ def snapshot_heap(pid, snap_dir, seq, block_mb=32):
             lo = max(start, hi - bs)
             blocks.append((lo, hi))
             hi = lo
-        for lo, hi in blocks:
+        for lo, hi in blocks[:max_blocks]:  # 只抓最高地址段，崩溃前先覆盖配置对象区
             path = os.path.join(snap_dir, f"heap_{seq:03d}_{lo:x}.bin")
             try:
                 blob = gk.dump_region(None, pid, lo, hi)
@@ -228,42 +248,66 @@ def launch_app_and_wait():
     snap_dir = tempfile.mkdtemp(prefix="gric_snap_")
     snaps, seq = [], 0
     t0 = time.time()
+    window = wait_sec + 60
+    relaunches = 0
 
-    # 2. 立即逐轮快照 + 顺带点隐私协议/引导页：不等点中同意才 dump。
-    #    点同意后进程可能立刻崩溃（存活窗口只有几秒），先等同意再抓会
-    #    全空；快照与点击交错进行，崩溃重启后跟随新 pid 继续。
-    #    总时长沿用 wait_sec 语义（另 +60s 兜底覆盖重启后的存活窗口）。
-    print("[*] 立即抓堆快照并顺带点隐私协议（不等同意才 dump）...")
-    seen_pid = pid
-    consent_done = False
-    while time.time() - t0 < wait_sec + 60:
-        pid = app_main_pid()
-        if pid is None:
-            print(f"[警告] 主进程已消失（libndk 崩溃常见），"
-                  f"用已抓到的 {len(snaps)} 个堆快照块离线扫描")
-            return snaps
-        if pid != seen_pid:
-            print(f"[*] 主进程 PID 变化 {seen_pid} -> {pid}（崩溃后重启），跟随新进程")
-            seen_pid = pid
-            consent_done = False   # 新进程可能再弹引导页，重新尝试点击
+    def grab(pid, tag):
+        nonlocal seq
         files = snapshot_heap(pid, snap_dir, seq)
         if files:
             snaps.extend(files)
             seq += 1
-            print(f"    ... {int(time.time() - t0)}s，第 {seq} 轮 +{len(files)} 块")
-        if not consent_done and tap_consent():
-            consent_done = True
-            # 点中同意后 SDK 开始 init、进程可能随即崩溃：立刻再抓一轮，
-            # 抢在崩溃前覆盖密钥解密进配置对象的窗口。
-            pid = app_main_pid()
-            if pid is not None:
-                files = snapshot_heap(pid, snap_dir, seq)
-                if files:
-                    snaps.extend(files)
-                    seq += 1
-                    print(f"    ... {int(time.time() - t0)}s，同意后即抓 "
-                          f"+{len(files)} 块")
-        time.sleep(2)
+            print(f"    ... {int(time.time() - t0)}s，{tag} +{len(files)} 块"
+                  f"（累计 {len(snaps)} 块）")
+            # 磁盘上限：超 160 块删最旧的（新轮次更可能含已解密密钥）
+            while len(snaps) > 160:
+                try:
+                    os.remove(snaps.pop(0))
+                except OSError:
+                    snaps.pop(0)
+        return files
+
+    # 2. 多轮循环：盲点同意 -> 抓高地址快照 -> uiautomator 兜底点同意 ->
+    #    再抓。主进程崩溃（libndk）不结束：重新 am start 拉起继续，
+    #    直到总窗口用完——单轮存活 ~14s 抓不到已解密密钥，需多轮累积，
+    #    且重启后的进程才完成 SDK init。
+    print("[*] 多轮抓取：盲点同意+快照交替，崩溃自动重拉 App...")
+    seen_pid = None
+    round_no = 0
+    while time.time() - t0 < window:
+        pid = app_main_pid()
+        if pid is None:
+            if relaunches >= 20:
+                print("[警告] 重拉次数达上限，停止")
+                break
+            relaunches += 1
+            print(f"[*] 主进程消失，第 {relaunches} 次重新拉起 App...")
+            core.adb("shell", "am", "start", "-n", core.ACTIVITY)
+            for _ in range(12):
+                time.sleep(2)
+                if app_main_pid() or time.time() - t0 >= window:
+                    break
+            seen_pid = None
+            continue
+        if pid != seen_pid:
+            round_no += 1
+            print(f"[*] 第 {round_no} 轮进程 PID={pid}")
+            seen_pid = pid
+            blind_tap_consent()          # 先抢点同意，触发 SDK init
+            time.sleep(1)
+            grab(pid, "盲点后")
+        if tap_consent():                # uiautomator 精确兜底
+            time.sleep(1)
+            pid2 = app_main_pid()
+            if pid2:
+                grab(pid2, "同意后")
+        else:
+            pid2 = app_main_pid()
+            if pid2:
+                grab(pid2, "轮次快照")
+        time.sleep(1)
+    print(f"[*] 窗口结束：共 {round_no} 轮进程、重拉 {relaunches} 次、"
+          f"快照 {len(snaps)} 块")
     return snaps
 
 
@@ -275,6 +319,26 @@ def resolve_har(cli_path):
         return cli_path
     b64 = os.environ.get("GRIC_HAR_B64", "").strip()
     if not b64:
+        # 仓库内自带验证 HAR 兜底：extract_gric_key.discover_har 只查
+        # LynkCoHelper/ 与仓库根两层且取最新 *.har；这里显式多层查找并
+        # 直接 --har 传给 scan，避免层级/命名对不上时静默跳过复算。
+        roots = [HERE, os.path.dirname(HERE),
+                 os.path.dirname(os.path.dirname(HERE)), os.getcwd()]
+        for root in roots:
+            for name in ("gric_verify.har",):
+                cand = os.path.join(root, name)
+                if os.path.exists(cand):
+                    print(f"[*] 使用仓库内验证 HAR: {cand}")
+                    return cand
+        for root in roots:
+            try:
+                for name in sorted(os.listdir(root)):
+                    if name.lower().endswith(".har"):
+                        cand = os.path.join(root, name)
+                        print(f"[*] 使用仓库内验证 HAR: {cand}")
+                        return cand
+            except OSError:
+                continue
         return None
     try:
         data = base64.b64decode(b64)
