@@ -118,6 +118,26 @@ def ensure_root():
     print(f"[*] adb root: {out.strip() or '(已是 root)'}")
     time.sleep(2)
     core.adb("wait-for-device")
+    # 校验确实 uid=0：adbd 未切 root 时读 /proc/<pid>/mem 会被拒、快照全空。
+    ident = core.adb("shell", "id").strip()
+    print(f"[*] adb shell id: {ident}")
+    if "uid=0" not in ident:
+        print("[!] 非 root，重试 adb root 一次...")
+        out = core.adb("root")
+        print(f"[*] adb root（重试）: {out.strip() or '(已是 root)'}")
+        time.sleep(2)
+        core.adb("wait-for-device")
+        ident = core.adb("shell", "id").strip()
+        print(f"[*] adb shell id（重试后）: {ident}")
+        if "uid=0" not in ident:
+            print("[警告] 仍非 root，堆 dump 大概率读不到（继续尝试）")
+    # SELinux enforcing 可能拦 /proc/<pid>/mem 读取，尝试切 permissive（失败忽略）。
+    try:
+        core.adb("shell", "setenforce", "0")
+        print(f"[*] setenforce 0 后 getenforce: "
+              f"{core.adb('shell', 'getenforce').strip()}")
+    except Exception as e:
+        print(f"[!] setenforce 0 失败（忽略）：{e}")
 
 
 def app_main_pid():
@@ -164,8 +184,13 @@ def snapshot_heap(pid, snap_dir, seq, block_mb=32):
                 blob = gk.dump_region(None, pid, lo, hi)
             except Exception:
                 break   # 进程崩溃：已落盘的分块仍有价值
-            if not blob:
-                continue
+            if len(blob) < 4096:
+                # dd 读失败时 stdout 里是报错文本（dump_region 不查返回码）：
+                # 打出原文便于定位（权限/进程已死/地址失效），不写垃圾文件，
+                # 并停本轮剩余块（同 pid 后续块大概率同样读不到）。
+                print(f"    [!] dump 块 {lo:x}-{hi:x} 仅 {len(blob)} 字节，"
+                      f"疑似 dd 报错：{blob.decode('utf-8', 'replace').strip()!r}")
+                return files
             with open(path, "wb") as f:
                 f.write(blob)
             files.append(path)
@@ -177,9 +202,11 @@ def launch_app_and_wait():
 
     实证（run 38369132429）：壳在 libndk 翻译下周期性 SIGSEGV，系统自动
     重启 App；重启后的进程会完成 SDK init、密钥解密进配置对象。因此：
-      1. 紧凑循环点「同意」（SDK init 被隐私协议阻塞，点不中则密钥不解密）；
-      2. 对每轮存活窗口抓高地址优先全堆快照（新对象偏向堆尾）；
-      3. 进程崩溃即停，用快照离线扫。
+      1. 启动后立即逐轮抓高地址优先全堆快照，顺带点「同意」——不等点中
+         同意才 dump：点同意后进程可能立刻崩溃，先等同意会错过存活窗口
+         （实测三次快照全 0MB）；SDK init 被隐私协议阻塞，点不中则密钥
+         不解密，所以每轮仍尝试点击；
+      2. 进程崩溃后跟随系统自动重启的新 pid 继续抓，用快照离线扫。
     返回 [快照文件路径]（可为空；快照已覆盖活进程全堆，无需另做活扫）。"""
     print(f"[*] 启动 App: {core.ACTIVITY}")
     core.adb("shell", "am", "start", "-n", core.ACTIVITY)
@@ -202,20 +229,13 @@ def launch_app_and_wait():
     snaps, seq = [], 0
     t0 = time.time()
 
-    # 2. 紧凑循环点隐私协议/引导页（uiautomator 单次 ~6s，循环到点中/崩溃/超时）
-    print("[*] 尝试点掉隐私协议/引导页（SDK 初始化的前置）...")
-    while time.time() - t0 < wait_sec:
-        if app_main_pid() is None:
-            print("[警告] App 主进程已消失（未点中同意即崩溃）")
-            return snaps
-        if tap_consent():
-            break
-
-    # 3. 高地址优先分块快照：每轮覆盖当前主进程全堆，崩溃重启自动跟随；
-    #    周期性补点引导页后续页；主进程消失即停
-    print("[*] SDK 初始化中，高地址优先抓主进程堆快照...")
-    seen_pid = app_main_pid()
-    next_tap = time.time() + 20
+    # 2. 立即逐轮快照 + 顺带点隐私协议/引导页：不等点中同意才 dump。
+    #    点同意后进程可能立刻崩溃（存活窗口只有几秒），先等同意再抓会
+    #    全空；快照与点击交错进行，崩溃重启后跟随新 pid 继续。
+    #    总时长沿用 wait_sec 语义（另 +60s 兜底覆盖重启后的存活窗口）。
+    print("[*] 立即抓堆快照并顺带点隐私协议（不等同意才 dump）...")
+    seen_pid = pid
+    consent_done = False
     while time.time() - t0 < wait_sec + 60:
         pid = app_main_pid()
         if pid is None:
@@ -225,14 +245,24 @@ def launch_app_and_wait():
         if pid != seen_pid:
             print(f"[*] 主进程 PID 变化 {seen_pid} -> {pid}（崩溃后重启），跟随新进程")
             seen_pid = pid
-        if time.time() > next_tap:
-            next_tap += 20
-            tap_consent()
+            consent_done = False   # 新进程可能再弹引导页，重新尝试点击
         files = snapshot_heap(pid, snap_dir, seq)
         if files:
             snaps.extend(files)
             seq += 1
             print(f"    ... {int(time.time() - t0)}s，第 {seq} 轮 +{len(files)} 块")
+        if not consent_done and tap_consent():
+            consent_done = True
+            # 点中同意后 SDK 开始 init、进程可能随即崩溃：立刻再抓一轮，
+            # 抢在崩溃前覆盖密钥解密进配置对象的窗口。
+            pid = app_main_pid()
+            if pid is not None:
+                files = snapshot_heap(pid, snap_dir, seq)
+                if files:
+                    snaps.extend(files)
+                    seq += 1
+                    print(f"    ... {int(time.time() - t0)}s，同意后即抓 "
+                          f"+{len(files)} 块")
         time.sleep(2)
     return snaps
 
